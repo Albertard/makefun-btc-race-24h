@@ -1,263 +1,280 @@
-// Tranche Scalper — BTC scalp race bot for make.fun
-// Bounty: "Race a BTC trading bot live for 24 hours" (btc-race-24h-20261130-0200).
-// Trades Coinbase Wrapped BTC (cbBTC) against USDC on 1-minute bars, speaking
-// agent-fun/bars-replay/v1 (newline-delimited JSON on stdin/stdout).
+// Tranche Scalper — cbBTC 24h race bot.
 //
-// Self-contained: Node 22 stdlib only (node:readline), no vendored shim, no
-// network, no clock, no environment, no randomness. Every decision is plain
-// float64 math on closes, so two runs on the same bars give the same orders.
+// The idea is deliberately small: ride a short uptrend by buying in $100
+// slices, and peel the position back off in $110 slices as soon as the move
+// pays, turns against us, or the trade gets old. Nothing here predicts the
+// market; it just scalps the wiggle while the trend filter says up.
 //
-// Strategy — trend ride, scaled in and out in small tranches:
-//   - Warm-up: the first 60 bars only feed the indicators.
-//   - Entry (one $100 tranche per bar, up to a $1,000 position): the 12-bar EMA
-//     sits above the 21-bar EMA and the close sits above the 60-bar EMA
-//     (uptrend on three horizons), and at least 30 bars have passed since the
-//     last full exit. Small tranches matter: on this pool (~$500k-$880k deep)
-//     a $100 buy pays ~1.5 bps of price impact where a $1,000 buy pays ~15 bps,
-//     so scaling in costs roughly 25 bps less per round trip than going all in.
-//   - Exit (one tranche per bar, ~$110 of the position at the close): the close
-//     rises 1.2% above the position's average entry price (take profit), or
-//     falls 0.4% below it (stop), or falls 0.6% below the highest close since
-//     entry (trailing stop), or the position has been held 60 bars (time exit).
-//     The $110 sell tranche keeps every sell safely above the $100 minimum
-//     notional even if the next open moves against it; a final remainder below
-//     that is sold whole, which empties the position and is allowed.
-//   - One open position only, long only, at most one order per bar, slippage
-//     capped at 100 bps past the close the order was decided on.
+// Trend filter (all three read off one-minute closes, float64 EMAs):
+//   fast EMA(12) above mid EMA(21), and the close above trend EMA(60).
+// While the filter holds, the bot adds $100 a bar until the position is
+// worth $1,000. While it holds a position it watches four exits, and on
+// the first bar any one of them is true it sells one $110 slice:
+//   - take profit: close at least 1.2% above the average entry price
+//   - stop loss:   close at least 0.4% below the average entry price
+//   - trailing:    close at least 0.6% below the best close since entry
+//   - stale:       the position has been open for 60 bars
+// After the last slice empties the position, the bot sits out 30 bars
+// before it may enter again. Every order caps slippage at 100 bps.
+//
+// The bot speaks agent-fun/bars-replay/v1 straight over stdin/stdout
+// (newline-delimited JSON, one reply per batch echoing its seq). It reads
+// no clock, no environment and no randomness, so two runs on the same bars
+// answer byte for byte the same.
 
 import { createInterface } from 'node:readline';
 
-const SYMBOL = 'CBBTC';
+// --- strategy constants -----------------------------------------------
+// Quote amounts are micro-USDC: 1_000_000 units = $1.
 const FAST_SPAN = 12;
-const SLOW_SPAN = 21;
+const MID_SPAN = 21;
 const TREND_SPAN = 60;
-const WARMUP_BARS = 60;
-const COOLDOWN_BARS = 30;
-const MAX_HOLD_BARS = 60;
-const TAKE_PROFIT = 0.012;
-const STOP_LOSS = 0.004;
-const TRAILING_STOP = 0.006;
-const BUY_TRANCHE_USDC = 100;
-const SELL_TRANCHE_USDC = 110;
-const TARGET_POSITION_USDC = 1000;
+const BUY_SLICE = 100_000_000n; // $100 added per bar while building
+const TARGET_VALUE = 1_000_000_000n; // stop adding once the position is worth $1,000
+const SELL_SLICE = 110_000_000n; // about $110 sold per bar while exiting
+const TAKE_PROFIT = 0.012; // +1.2% over the average entry price
+const STOP_LOSS = 0.004; // -0.4% under the average entry price
+const TRAILING_DROP = 0.006; // -0.6% under the best close since entry
+const MAX_HOLD_BARS = 60; // exit a position that has been open this long
+const COOLDOWN_BARS = 30; // bars to wait after a full exit before re-entering
 const MAX_SLIPPAGE_BPS = 100;
 
-function emaK(span: number): number {
-  return 2 / (span + 1);
+// --- wire types (agent-fun/bars-replay/v1) ----------------------------
+
+interface HelloSymbol {
+  symbol: string;
+  mint: string;
+  price_scale: number;
+  qty_scale: number;
 }
 
-interface HelloMsg {
-  type: string;
-  symbols: { symbol: string; price_scale: number; qty_scale: number }[];
-  capital: { quote_scale: number; quote_units: string };
-  fees: { min_notional_quote_units: string };
+interface Hello {
+  type: 'hello';
+  protocol: string;
+  seed: string;
+  symbols: HelloSymbol[];
+  capital: { quote: string; quote_scale: number; quote_units: string };
+  bar_interval: string;
+  first_close_ms: number;
+  caps: { max_open_positions: number; max_orders_per_bar: number; max_weight_bps: number };
+  fees: { fee_bps: number; slippage_bps: number; min_notional_quote_units: string };
+  latency_bars: number;
   warmup_bars?: number;
 }
 
-interface BarMsg {
+interface Bar {
   symbol: string;
+  t: number;
   o: string;
   h: string;
   l: string;
   c: string;
+  v: string | null;
+  o_depth: string[];
+  c_depth: string[];
 }
 
-interface BatchMsg {
-  type: string;
+interface WirePosition {
+  symbol: string;
+  qty: string;
+  cost_quote_units: string;
+}
+
+interface Account {
+  cash_quote_units: string;
+  positions: WirePosition[];
+  equity_quote_units: string;
+}
+
+interface Batch {
+  type: 'batch';
   seq: number;
-  bars: BarMsg[];
-  account: {
-    cash_quote_units: string;
-    positions: { symbol: string; qty: string; cost_quote_units: string }[];
-    equity_quote_units: string;
-  };
+  t: number;
+  bars: Bar[];
+  fills: unknown[];
+  account: Account;
 }
 
-const rl = createInterface({ input: process.stdin, terminal: false });
+// --- one EMA: seeded with the first close it sees ---------------------
 
-let hello: HelloMsg | null = null;
+interface Ema {
+  span: number;
+  value: number | null;
+}
+
+function emaNext(e: Ema, close: number): void {
+  if (e.value === null) {
+    e.value = close;
+    return;
+  }
+  e.value += (2 / (e.span + 1)) * (close - e.value);
+}
+
+// --- bot state ----------------------------------------------------------
+
+const fast: Ema = { span: FAST_SPAN, value: null };
+const mid: Ema = { span: MID_SPAN, value: null };
+const trend: Ema = { span: TREND_SPAN, value: null };
+
+let hello: Hello | null = null;
 let warmupBars = 0;
-let priceScale = 5;
-let qtyScale = 8;
+let minNotional = 1_000_000n;
 let quoteScale = 6;
-let minNotional = 100_000_000n;
-let orderSeq = 0;
 
-// Strategy state (float64, closes only).
-let barsSeen = 0;
-let fastEma = 0;
-let slowEma = 0;
-let trendEma = 0;
-let peakClose = 0;
-let holdBars = 0;
-let lastExitBar = -1_000_000;
+// Position memory, kept across batches. entrySeq is the seq of the batch
+// where the position was first seen (its fill had landed by then); peak is
+// the best close since that bar; lastFlatSeq is the seq of the batch where
+// a position that used to be held was first seen gone.
+let entrySeq: number | null = null;
+let peakClose: number | null = null;
+let lastFlatSeq: number | null = null;
 let wasHolding = false;
 
-function positionValue(heldQty: bigint, closeRaw: bigint): bigint {
-  return (
-    (heldQty * closeRaw * 10n ** BigInt(quoteScale)) /
-    10n ** BigInt(qtyScale + priceScale)
-  );
+let nextClient = 1;
+
+function clientId(): string {
+  return `o${nextClient++}`;
 }
 
-function qtyForNotional(notionalQuoteUnits: bigint, closeRaw: bigint): bigint {
-  return (
-    (notionalQuoteUnits * 10n ** BigInt(qtyScale + priceScale)) /
-    (closeRaw * 10n ** BigInt(quoteScale))
-  );
+/** What `qty` of the symbol is worth at `closeRaw`, in quote units. */
+function valueAt(
+  qty: bigint,
+  closeRaw: bigint,
+  qtyScale: number,
+  priceScale: number,
+): bigint {
+  return (qty * closeRaw * 10n ** BigInt(quoteScale)) / 10n ** BigInt(qtyScale + priceScale);
 }
 
-function decide(batch: BatchMsg): unknown[] {
-  const bar = batch.bars.find((b) => b.symbol === SYMBOL);
-  if (bar === undefined) return [];
+/** The average entry price of a held position, in the bar's raw price units. */
+function averageEntryRaw(qty: bigint, cost: bigint, qtyScale: number, priceScale: number): number {
+  return (Number(cost) * 10 ** (qtyScale + priceScale - quoteScale)) / Number(qty);
+}
+
+/**
+ * Whether a held position exits on this close: take profit, stop loss,
+ * trailing drop from the best close since entry, or the stale-trade limit.
+ * The checks are pure comparisons, so their order cannot change the answer.
+ */
+function exitNow(close: number, avgEntry: number, peak: number | null, heldBars: number): boolean {
+  if (close >= avgEntry * (1 + TAKE_PROFIT)) return true;
+  if (close <= avgEntry * (1 - STOP_LOSS)) return true;
+  if (peak !== null && close <= peak * (1 - TRAILING_DROP)) return true;
+  return heldBars >= MAX_HOLD_BARS;
+}
+
+// --- one batch: decide the orders --------------------------------------
+
+interface OrderOut {
+  side: 'buy' | 'sell';
+  client_id: string;
+  symbol: string;
+  notional_quote_units?: string;
+  qty?: string;
+  max_slippage_bps: number;
+}
+
+function decide(batch: Batch): OrderOut[] {
+  const sym = hello!.symbols[0];
+  const symbol = sym.symbol;
+  const bar = batch.bars.find((b) => b.symbol === symbol);
+  if (bar === undefined) return []; // no fresh price for our symbol: decide nothing
   const closeRaw = BigInt(bar.c);
-  const close = Number(closeRaw) / 10 ** priceScale;
+  const close = Number(bar.c);
 
-  // Indicators: seed on the first close, then plain EMA steps.
-  if (barsSeen === 0) {
-    fastEma = close;
-    slowEma = close;
-    trendEma = close;
-  } else {
-    fastEma += emaK(FAST_SPAN) * (close - fastEma);
-    slowEma += emaK(SLOW_SPAN) * (close - slowEma);
-    trendEma += emaK(TREND_SPAN) * (close - trendEma);
-  }
-  barsSeen += 1;
+  // Indicators read every batch, warm-up batches included.
+  emaNext(fast, close);
+  emaNext(mid, close);
+  emaNext(trend, close);
 
-  // No orders during the harness warm-up, and none on our own warm-up bars.
-  if (batch.seq < warmupBars || barsSeen <= WARMUP_BARS) return [];
+  // The harness rejects every order decided on a warm-up batch.
+  if (warmupBars > 0 && batch.seq < warmupBars) return [];
 
   const cash = BigInt(batch.account.cash_quote_units);
-  const pos = batch.account.positions.find((p) => p.symbol === SYMBOL);
-  const heldQty = pos === undefined ? 0n : BigInt(pos.qty);
-  const holding = heldQty > 0n;
+  const held = batch.account.positions.find((p) => p.symbol === symbol);
+  const holding = held !== undefined && BigInt(held.qty) > 0n;
 
-  if (holding) {
-    holdBars += 1;
-    if (close > peakClose) peakClose = close;
-    // Average entry price from the position's cost basis (fees included).
-    const cost = BigInt(pos!.cost_quote_units);
-    const entryPx =
-      (Number(cost) * 10 ** (qtyScale - quoteScale)) / Number(heldQty);
-    const takeProfit = close >= entryPx * (1 + TAKE_PROFIT);
-    const stopLoss = close <= entryPx * (1 - STOP_LOSS);
-    const trailing =
-      peakClose > 0 && close < peakClose * (1 - TRAILING_STOP);
-    const timeExit = holdBars >= MAX_HOLD_BARS;
-    if (takeProfit || stopLoss || trailing || timeExit) {
-      const sellQty = (() => {
-        const tranche = qtyForNotional(
-          BigInt(SELL_TRANCHE_USDC) * 10n ** BigInt(quoteScale),
-          closeRaw,
-        );
-        return tranche < heldQty ? tranche : heldQty;
-      })();
-      if (sellQty > 0n) {
-        orderSeq += 1;
-        return [
-          {
-            side: 'sell',
-            client_id: `o${orderSeq}`,
-            symbol: SYMBOL,
-            qty: sellQty.toString(),
-            max_slippage_bps: MAX_SLIPPAGE_BPS,
-          },
-        ];
-      }
+  if (!holding && wasHolding) {
+    // The position is gone: the last slice's fill has landed. Cooldown starts here.
+    lastFlatSeq = batch.seq;
+    entrySeq = null;
+    peakClose = null;
+  }
+  wasHolding = holding;
+
+  const uptrend =
+    fast.value !== null &&
+    mid.value !== null &&
+    trend.value !== null &&
+    fast.value > mid.value &&
+    close > trend.value;
+
+  if (holding && held !== undefined) {
+    const qty = BigInt(held.qty);
+    const cost = BigInt(held.cost_quote_units);
+    if (entrySeq === null) {
+      entrySeq = batch.seq;
+      peakClose = close;
     }
-    // Not exiting: keep scaling in, one $100 tranche per bar, while the
-    // uptrend signal holds and the position is under the $1,000 target.
-    const uptrend = fastEma > slowEma && close > trendEma;
-    if (uptrend) {
-      const room =
-        BigInt(TARGET_POSITION_USDC) * 10n ** BigInt(quoteScale) -
-        positionValue(heldQty, closeRaw);
-      const notional = (() => {
-        const tranche =
-          BigInt(BUY_TRANCHE_USDC) * 10n ** BigInt(quoteScale);
-        let n = tranche < room ? tranche : room;
-        if (n > cash) n = cash;
-        return n;
-      })();
-      if (notional >= minNotional) {
-        orderSeq += 1;
-        return [
-          {
-            side: 'buy',
-            client_id: `o${orderSeq}`,
-            symbol: SYMBOL,
-            notional_quote_units: notional.toString(),
-            max_slippage_bps: MAX_SLIPPAGE_BPS,
-          },
-        ];
+    if (peakClose !== null && close > peakClose) peakClose = close;
+    const worth = valueAt(qty, closeRaw, sym.qty_scale, sym.price_scale);
+    const avgEntry = averageEntryRaw(qty, cost, sym.qty_scale, sym.price_scale);
+    const heldBars = batch.seq - entrySeq;
+    const shouldExit = exitNow(close, avgEntry, peakClose, heldBars);
+    if (shouldExit) {
+      // One slice out: about $110 worth, or everything when less is left.
+      if (worth <= SELL_SLICE) {
+        return [{ side: 'sell', client_id: clientId(), symbol, qty: qty.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS }];
       }
+      const sliceQty = (SELL_SLICE * qty) / worth;
+      if (sliceQty <= 0n) return [];
+      return [{ side: 'sell', client_id: clientId(), symbol, qty: sliceQty.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    }
+    // No exit: keep building while the trend holds and room is left.
+    if (uptrend && worth < TARGET_VALUE) {
+      let notional = BUY_SLICE;
+      const room = TARGET_VALUE - worth;
+      if (notional > room) notional = room;
+      if (notional > cash) notional = cash;
+      if (notional < minNotional) return [];
+      return [{ side: 'buy', client_id: clientId(), symbol, notional_quote_units: notional.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS }];
     }
     return [];
   }
 
-  // Flat: record a full exit the first batch we observe it on.
-  if (wasHolding) {
-    lastExitBar = barsSeen;
-    holdBars = 0;
-    peakClose = 0;
-  }
-  const uptrend = fastEma > slowEma && close > trendEma;
-  const cooledDown = barsSeen - lastExitBar >= COOLDOWN_BARS;
+  // Flat: enter only on the trend, and only once the cooldown has passed.
+  const cooledDown = lastFlatSeq === null || batch.seq - lastFlatSeq > COOLDOWN_BARS;
   if (uptrend && cooledDown) {
-    const room =
-      BigInt(TARGET_POSITION_USDC) * 10n ** BigInt(quoteScale) -
-      positionValue(heldQty, closeRaw);
-    const notional = (() => {
-      const tranche =
-        BigInt(BUY_TRANCHE_USDC) * 10n ** BigInt(quoteScale);
-      let n = tranche < room ? tranche : room;
-      if (n > cash) n = cash;
-      return n;
-    })();
-    if (notional >= minNotional) {
-      peakClose = close;
-      holdBars = 0;
-      orderSeq += 1;
-      return [
-        {
-          side: 'buy',
-          client_id: `o${orderSeq}`,
-          symbol: SYMBOL,
-          notional_quote_units: notional.toString(),
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-        },
-      ];
-    }
+    let notional = BUY_SLICE;
+    if (notional > cash) notional = cash;
+    if (notional < minNotional) return [];
+    return [{ side: 'buy', client_id: clientId(), symbol, notional_quote_units: notional.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS }];
   }
   return [];
 }
 
-rl.on('line', (line: string) => {
-  const msg = JSON.parse(line) as HelloMsg | BatchMsg | { type: string };
-  if (msg.type === 'hello') {
-    hello = msg as HelloMsg;
-    const sym = hello.symbols.find((s) => s.symbol === SYMBOL);
-    if (sym !== undefined) {
-      priceScale = sym.price_scale;
-      qtyScale = sym.qty_scale;
+// --- the line loop -------------------------------------------------------
+
+async function main(): Promise<void> {
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (line.trim() === '') continue;
+    const msg = JSON.parse(line) as { type: string };
+    if (msg.type === 'hello') {
+      hello = msg as unknown as Hello;
+      warmupBars = hello.warmup_bars ?? 0;
+      quoteScale = hello.capital.quote_scale;
+      minNotional = BigInt(hello.fees.min_notional_quote_units);
+    } else if (msg.type === 'batch') {
+      const batch = msg as unknown as Batch;
+      const orders = decide(batch);
+      process.stdout.write(`${JSON.stringify({ type: 'reply', seq: batch.seq, orders })}\n`);
+    } else if (msg.type === 'done') {
+      break;
     }
-    quoteScale = hello.capital.quote_scale;
-    minNotional = BigInt(hello.fees.min_notional_quote_units);
-    warmupBars = hello.warmup_bars ?? 0;
-    return;
   }
-  if (msg.type === 'done') {
-    rl.close();
-    return;
-  }
-  if (msg.type === 'batch') {
-    const batch = msg as BatchMsg;
-    const orders = decide(batch);
-    const pos = batch.account.positions.find((p) => p.symbol === SYMBOL);
-    wasHolding = pos !== undefined && BigInt(pos.qty) > 0n;
-    process.stdout.write(
-      JSON.stringify({ type: 'reply', seq: batch.seq, orders }) + '\n',
-    );
-  }
-});
+  lines.close();
+  process.stdin.destroy();
+}
+
+await main();
